@@ -21,5 +21,3 @@ Thumbs.db
 
 # Plans
 .kilo/*
-!.kilo/plans/
-!.kilo/plans/**

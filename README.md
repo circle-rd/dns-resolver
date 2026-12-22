@@ -339,7 +339,6 @@ The published image supports the following platforms:
 | -------------- | ---------------------------------------- |
 | `linux/amd64`  | x86-64 servers, VMs                      |
 | `linux/arm64`  | ARM64 (Apple M\*, AWS Graviton, RPi 4/5) |
-| `linux/arm/v7` | ARMv7 (Raspberry Pi 2/3)                 |
 
 Docker will automatically pull the correct variant for your host.
 
