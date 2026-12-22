@@ -36,6 +36,6 @@ Why DNS Resolver?
 ::::
 ::::u-page-feature{icon="i-lucide-lock" title="ACME DNS-01 support" description="Enable ACME_DNS_ENABLED=true to forward auth.DOMAIN queries to an acme-dns sidecar — enabling DNS-01 certificate issuance without exposing port 80."}
 ::::
-::::u-page-feature{icon="i-lucide-layers" title="Single container, two binaries" description="CoreDNS 1.12 and docker-gen run as sibling processes inside one Alpine container. No orchestration overhead, no shared volumes."}
+::::u-page-feature{icon="i-lucide-layers" title="Single container, three processes" description="CoreDNS 1.15, docker-gen 0.18 and the zone registry run as sibling processes inside one Alpine container. No orchestration overhead, one state volume for the registry."}
 ::::
 :::

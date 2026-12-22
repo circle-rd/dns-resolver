@@ -1,7 +1,7 @@
 #!/bin/sh
 # dns-resolver — unified entrypoint
-# Generates Corefile and zone file from templates using envsubst,
-# then starts CoreDNS and docker-gen as co-managed processes.
+# Generates the Corefile and the DOMAIN zone file from templates using envsubst, writes the zone
+# files of DOMAINS through dns-registry, then starts docker-gen, the registry and CoreDNS.
 set -e
 
 : "${DOMAIN:?DOMAIN environment variable is required}"
@@ -16,7 +16,7 @@ ZONE_RELOAD="${ZONE_RELOAD:-30s}"
 DOCKERGEN_WAIT="${DOCKERGEN_WAIT:-5s:30s}"
 export DNS_UPSTREAM HOSTS_RELOAD ZONE_RELOAD DOCKERGEN_WAIT
 
-echo "=== DNS Resolver (CoreDNS + docker-gen) ==="
+echo "=== DNS Resolver (CoreDNS + docker-gen + dns-registry) ==="
 echo "  Domain       : ${DOMAIN}"
 echo "  Host IP      : ${HOST_IP}"
 echo "  Upstream DNS : ${DNS_UPSTREAM}"
@@ -25,8 +25,9 @@ echo "  ACME DNS-01  : ${ACME_DNS_ENABLED}"
 echo "  Hosts reload : ${HOSTS_RELOAD}  (CoreDNS re-reads /etc/coredns/hosts)"
 echo "  Zone reload  : ${ZONE_RELOAD}  (CoreDNS re-reads the zone file)"
 echo "  docker-gen   : wait ${DOCKERGEN_WAIT}  (min:max debounce)"
+echo "  Registry     : DOMAINS=${DOMAINS:-<none>}"
 
-# ── Zone serial — date-based (YYYYMMDDNN) ──────────────────────────────────
+# ── Zone serial — date-based (YYYYMMDDNN) for the DOMAIN zone ───────────────
 SERIAL="$(date -u +'%Y%m%d%H')"
 export SERIAL
 
@@ -43,8 +44,8 @@ fi
 export DNS_DOMAIN_FORWARD
 
 # ── ACME DNS-01 forward block ───────────────────────────────────────────────
-# ACME_DNS_ENABLED=true → ajoute un stanza forward dans le Corefile qui proxy
-# toutes les requêtes auth.${DOMAIN} vers le sidecar acme-dns (REST + DNS).
+# ACME_DNS_ENABLED=true → forwards auth.${DOMAIN} queries to the internal acme-dns sidecar.
+# Required for DOMAINS zones too: the CA resolves the CNAME target under auth.${DOMAIN}.
 if [ "${ACME_DNS_ENABLED}" = "true" ]; then
     ACME_DNS_BLOCK="# ── ACME DNS-01 challenge zone ──────────────────────────────────────────────────
 # Proxy all auth.${DOMAIN} queries to the acme-dns sidecar.
@@ -59,17 +60,23 @@ fi
 export ACME_DNS_BLOCK
 
 # ── Generate zone file ─────────────────────────────────────────────────────
-# Note: envsubst is called with an explicit variable list so that DNS zone
+# envsubst is called with an explicit variable list so that DNS zone
 # directives starting with $ (e.g. $TTL, $ORIGIN) are NOT substituted.
 mkdir -p /etc/coredns/zones
 envsubst '${DOMAIN} ${HOST_IP} ${SERIAL}' \
     < /templates/zone.template \
     > "/etc/coredns/zones/db.${DOMAIN}"
 
+# ── Zone files of DOMAINS ──────────────────────────────────────────────────
+# Written before CoreDNS starts. Writes /etc/coredns/zones.conf (server blocks), appended below.
+dns-registry init
+
 # ── Generate Corefile ──────────────────────────────────────────────────────
 envsubst '${DOMAIN} ${DNS_UPSTREAM} ${DNS_DOMAIN_FORWARD} ${ACME_DNS_BLOCK} ${HOSTS_RELOAD} ${ZONE_RELOAD}' \
     < /templates/Corefile.template \
     > /etc/coredns/Corefile
+printf "\n" >> /etc/coredns/Corefile
+cat /etc/coredns/zones.conf >> /etc/coredns/Corefile
 
 # Seed an empty hosts file (populated at runtime by docker-gen)
 touch /etc/coredns/hosts
@@ -79,18 +86,27 @@ cat /etc/coredns/Corefile
 echo "=========================="
 
 # Start docker-gen in the background — watches Docker socket and rewrites the
-# hosts file on every container start/stop (5 s debounce, 30 s max delay).
+# hosts file on every container start/stop (debounce set by DOCKERGEN_WAIT).
 docker-gen -watch -wait "${DOCKERGEN_WAIT}" /templates/hosts.tmpl /etc/coredns/hosts &
 DOCKER_GEN_PID=$!
 echo "docker-gen started (PID ${DOCKER_GEN_PID})"
+
+# Start the registry: polls Traefik, serves zone updates and the ACME storage API.
+dns-registry serve &
+REGISTRY_PID=$!
+echo "dns-registry started (PID ${REGISTRY_PID})"
 
 # Start CoreDNS in the background so we can capture its PID.
 coredns -conf /etc/coredns/Corefile &
 COREDNS_PID=$!
 echo "coredns started (PID ${COREDNS_PID})"
 
-# Forward SIGTERM / SIGINT to both child processes for a clean shutdown.
-trap 'kill ${DOCKER_GEN_PID} ${COREDNS_PID} 2>/dev/null' TERM INT
+# Forward SIGTERM / SIGINT to every child process, then wait for all of them to exit.
+terminate() {
+    kill -TERM "${DOCKER_GEN_PID}" "${REGISTRY_PID}" "${COREDNS_PID}" 2>/dev/null || true
+}
+trap terminate TERM INT
 
-# Keep the entrypoint alive until one of the processes exits.
-wait ${COREDNS_PID} ${DOCKER_GEN_PID}
+wait "${COREDNS_PID}" || true
+wait "${REGISTRY_PID}" || true
+wait "${DOCKER_GEN_PID}" || true

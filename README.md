@@ -4,7 +4,7 @@
 [![GitHub Container Registry](https://img.shields.io/badge/ghcr.io-circle--rd%2Fdns--resolver-blue?logo=docker)](https://github.com/Circle-RD/dns-resolver/pkgs/container/dns-resolver)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Internal DNS resolver combining **CoreDNS** and **docker-gen** in a single container. Automatically populates DNS entries for every running container and resolves your domain zone to the host IP — ready to pair with Traefik for zero-config service routing.
+Internal DNS resolver combining **CoreDNS**, **docker-gen** and a **zone registry** in a single container. Automatically populates DNS entries for every running container, resolves your domain zone to the host IP, and serves additional zones from the Traefik instances that host them. Ready to pair with Traefik for zero-config service routing.
 
 Configured entirely via **environment variables**. No config file to maintain.
 
@@ -19,11 +19,12 @@ flowchart LR
     subgraph container["dns-resolver container"]
         coredns["CoreDNS\n:53 UDP/TCP"]
         dockergen["docker-gen\n(background watcher)"]
+        registry["dns-registry\n:8081 (poll, ACME storage)"]
     end
 
     traefik["Traefik\n(reverse proxy)"]
-    svc1["Service A"]
-    svc2["Service B"]
+    traefikB["Traefik of zone b.org\n(API :8080)"]
+    acmedns["acme-dns\n(internal)"]
     docker["🐋 Docker socket"]
 
     client -->|"DNS query\n*.home.example.com"| coredns
@@ -31,12 +32,14 @@ flowchart LR
     coredns -->|"container-name\n→ container IP\n(hosts file)"| client
     docker -->|"container start/stop\nevents"| dockergen
     dockergen -->|"rewrites\n/etc/coredns/hosts"| coredns
+    registry -->|"GET /api/http/routers"| traefik
+    registry -->|"GET /api/http/routers"| traefikB
+    registry -->|"zone files (a.com, b.org)"| coredns
+    registry -->|"register, update"| acmedns
     client -->|"HTTPS\nHost: svc-a.home.example.com"| traefik
-    traefik --> svc1
-    traefik --> svc2
 ```
 
-> docker-gen watches the Docker socket and rewrites `/etc/coredns/hosts` on every container event (`DOCKERGEN_WAIT` debounce, default 5 s–30 s). CoreDNS reloads the file at `HOSTS_RELOAD` interval (default 15 s), making new containers resolvable within seconds.
+> docker-gen watches the Docker socket and rewrites `/etc/coredns/hosts` on every container event (`DOCKERGEN_WAIT` debounce, default 5 s–30 s). CoreDNS reloads the file at `HOSTS_RELOAD` interval (default 15 s), making new containers resolvable within seconds. The registry polls the Traefik endpoints of `DOMAINS` every `TRAEFIK_POLL` (default 10 s).
 
 ---
 
@@ -72,12 +75,16 @@ docker compose up -d
 | `DNS_AUTHORITATIVE` | No       | `true`    | `true` → NXDOMAIN for unknown names; `false` → forward unknowns to upstream                  |
 | `ACME_DNS_ENABLED`  | No       | `false`   | Enable ACME DNS-01 support; adds a CoreDNS forward stanza for `auth.DOMAIN` (`true`/`false`) |
 | `HOSTS_RELOAD`      | No       | `15s`     | CoreDNS reload interval for `/etc/coredns/hosts`                                             |
-| `ZONE_RELOAD`       | No       | `30s`     | CoreDNS reload interval for `/etc/coredns/zone`                                              |
+| `ZONE_RELOAD`       | No       | `30s`     | CoreDNS reload interval for the `DOMAIN` zone file                                           |
 | `DOCKERGEN_WAIT`    | No       | `5s:30s`  | docker-gen debounce interval (default 5 s–30 s)                                              |
+| `DOMAINS`           | No       | empty     | Extra zones and their Traefik API endpoints: `a.com=192.168.10.10,192.168.10.13:8080;b.org=192.168.20.10`. See [Multiple zones](#multiple-zones-domains). |
+| `TRAEFIK_POLL`      | No       | `10s`     | Interval between two polls of each Traefik endpoint (`10s`, `2m`; `1s` to `1h`)              |
+| `TRAEFIK_MAX_FAILURES` | No    | `3`       | Failed polls before an endpoint's records are removed (`1` to `100`)                         |
+| `REGISTRY_PORT`     | No       | `8081`    | Registry HTTP port inside the container: ACME storage, TXT updates, `/healthz`. Publish on `HOST_IP`. |
 
-> **Note:** `HOST_IP` is typically the IP of the host running the container, but can also be a local IP of a router or other device.
+> **Note:** `HOST_IP` is typically the IP of the host running the container, but can also be a local IP of a router or other device. The registry compares the source IP of the endpoints with the zone endpoints, so `HOST_IP` is not used for zone matching.
 
-> **Production Tips:** On a docker infrastructure with few containers (stable), `DOCKERGEN=5s:30s` + `HOSTS_RELOAD=15s` is recommended. On a very dynamic infrastructure with many containers (unstable), `DOCKERGEN=1s:5s` + `HOSTS_RELOAD=5s` is recommended.
+> **Production Tips:** On a docker infrastructure with few containers (stable), `DOCKERGEN_WAIT=5s:30s` + `HOSTS_RELOAD=15s` is recommended. On a very dynamic infrastructure with many containers (unstable), `DOCKERGEN_WAIT=1s:5s` + `HOSTS_RELOAD=5s` is recommended.
 
 ### Authoritative vs split-horizon
 
@@ -90,37 +97,54 @@ Use `false` for split-horizon DNS — the zone is served locally, but unknown su
 
 ---
 
+## Multiple zones (DOMAINS)
+
+`DOMAINS` serves zones other than `DOMAIN` from the same resolver. Each Traefik instance serves one zone. A zone can have several Traefik instances, and a host reported by several of them is published with several A records (high availability).
+
+```ini
+DOMAIN=lab.lan
+DOMAINS="a.com=192.168.10.10,192.168.10.13:8080;b.org=192.168.20.10"
+```
+
+- `;` separates zones, `=` separates a zone from its Traefik endpoints, `,` separates endpoints. The port defaults to `8080`, the Traefik API entrypoint. IPv4 only.
+- `DOMAIN` is the local zone and must not appear in `DOMAINS`.
+- The registry polls `GET /api/http/routers` on each endpoint. A host is published at the endpoint IP that reports it, and only inside the zone of that endpoint.
+- Names of a `DOMAINS` zone that no endpoint publishes return `NXDOMAIN`. There is no wildcard.
+- An endpoint that stops answering keeps its records for `TRAEFIK_MAX_FAILURES` polls, then loses them. Its ACME accounts are kept.
+
+Each Traefik instance needs an API entrypoint and an `api@internal` router restricted to the resolver. The full configuration is in the [Traefik guide](docs-site/content/docs/guides/1.traefik.md).
+
+The startup refuses an invalid `DOMAINS`: duplicate or nested zones, a zone equal to `DOMAIN`, an endpoint without IP, an invalid or duplicate port, an IP used by two zones, or a zone without endpoint.
+
+---
+
 ## ACME DNS-01 challenge
 
-When paired with an internal CA ([step-ca](https://smallstep.com/docs/step-ca/), [Vault PKI](https://developer.hashicorp.com/vault/docs/secrets/pki), …) and Traefik, dns-resolver can serve the `_acme-challenge` TXT records required by the **DNS-01 challenge**, enabling fully automatic certificate issuance without exposing port 80.
+The registry issues the `_acme-challenge` CNAME for each certified host and forwards the TXT updates from Traefik to an internal **acme-dns** sidecar. Traefik only needs two variables, and they point at the registry, not at acme-dns. Accounts are created automatically: no manual CNAME is needed.
 
 ### How it works
 
 ```mermaid
 sequenceDiagram
     participant T as Traefik (lego)
+    participant R as Registry (dns-resolver)
+    participant AD as acme-dns (internal)
     participant CA as Internal CA
-    participant AD as acme-dns (sidecar)
     participant CD as CoreDNS (dns-resolver)
 
-    T->>CA: POST /acme/order (request cert)
-    CA-->>T: DNS-01 challenge token
-    T->>AD: POST /update (write TXT record)
-    AD-->>T: 200 OK
-    CA->>CD: TXT _acme-challenge.svc.auth.DOMAIN?
+    T->>R: GET /acme/svc.a.com
+    R->>AD: POST /register (first time only)
+    R-->>T: account (CNAME published in the zone)
+    CA->>CD: CNAME _acme-challenge.svc.a.com?
+    CD-->>CA: CNAME <uuid>.auth.DOMAIN
+    T->>R: POST /update (TXT)
+    R->>AD: POST /update (checked, then forwarded)
+    CA->>CD: TXT <uuid>.auth.DOMAIN?
     CD->>AD: forward auth.DOMAIN → acme-dns:53
     AD-->>CA: TXT <token>
-    CA-->>T: challenge passed → certificate
-    T->>AD: POST /update (clear TXT record)
 ```
 
-1. Traefik requests a certificate from the internal CA.
-2. The CA issues a DNS-01 challenge: create a TXT at `_acme-challenge.svc.auth.DOMAIN`.
-3. Traefik calls the **acme-dns REST API** (`POST /update`) to write the TXT record.
-4. The CA queries CoreDNS. Because `ACME_DNS_ENABLED=true`, CoreDNS forwards all `auth.DOMAIN` queries to the `acme-dns` sidecar, which responds with the TXT record.
-5. Challenge passes → certificate issued. Traefik cleans up the TXT record.
-
-> CoreDNS uses Docker's internal DNS to resolve the `acme-dns` hostname — no fixed container IP required.
+The registry only answers storage requests for hosts that a Traefik endpoint of the zone currently publishes. It refuses `POST /update` requests whose account, subdomain, source zone or secret do not match.
 
 ### Setup
 
@@ -130,9 +154,11 @@ sequenceDiagram
 ACME_DNS_ENABLED=true
 ```
 
-**2. Keep the `acme-dns` service in your compose** (already included in the example below).
+This adds the `auth.DOMAIN` forward. The CA must resolve `auth.DOMAIN` through the resolver, because the challenge CNAMEs point there.
 
-**3. Configure Traefik** (static config + environment variables):
+**2. Keep the `acme-dns` service in your compose** (see the example below). It is pinned to `joohoi/acme-dns:v2.0.2` and is internal only: nothing is published.
+
+**3. Configure Traefik** (static configuration + environment variables):
 
 ```yaml
 # traefik.yml — static configuration
@@ -150,24 +176,26 @@ certificatesResolvers:
 ```yaml
 # In the Traefik service environment block:
 environment:
-  - ACMEDNS_STORAGE_PATH=/data/acmedns.json # credentials per domain (auto-created)
-  - ACMEDNS_API_BASE=http://acme-dns:80 # acme-dns REST API (internal)
+  - ACME_DNS_API_BASE=http://<HOST_IP>:8081          # the registry, not acme-dns
+  - ACME_DNS_STORAGE_BASE_URL=http://<HOST_IP>:8081/acme
 ```
 
-> Traefik must share the `dns-net` network with `acme-dns` to reach its REST API.
-
-**First-time registration** — on first certificate request, the `acmedns` lego provider automatically calls `POST /register` on acme-dns and saves the per-domain credentials to `ACMEDNS_STORAGE_PATH`. Subsequent renewals are fully automatic.
+> The `ACMEDNS_*` names in earlier versions were not read by lego. Use the `ACME_DNS_*` names above.
 
 ### Testing
 
 ```bash
-# Register a domain and obtain credentials manually
-curl -s -X POST http://<HOST_IP or service name>:80/register | jq .
-# → { "username": "...", "password": "...", "fulldomain": "<uuid>.auth.home.example.com", ... }
+# Account of a host published by its zone (403 for any other host or source)
+curl -s http://<HOST_IP>:8081/acme/svc.a.com | jq .
 
-# Verify the TXT query reaches acme-dns via CoreDNS
-dig @<HOST_IP> _acme-challenge.test.auth.home.example.com TXT +short
+# Challenge CNAME published in the zone
+dig @<HOST_IP> _acme-challenge.svc.a.com CNAME +short
+
+# Registry state, one entry per endpoint
+curl -s http://<HOST_IP>:8081/healthz | jq .
 ```
+
+Full guide: [ACME DNS-01 challenge](docs-site/content/docs/guides/2.acme-dns01.md).
 
 ---
 
@@ -178,6 +206,7 @@ dig @<HOST_IP> _acme-challenge.test.auth.home.example.com TXT +short
 ```yaml
 volumes:
   acme_dns_data:
+  dns_state:
 
 configs:
   acme_dns_config:
@@ -191,7 +220,7 @@ configs:
       debug = false
 
       [database]
-      engine = "sqlite3"
+      engine = "sqlite"
       connection = "/var/lib/acme-dns/acme-dns.db"
 
       [api]
@@ -199,7 +228,6 @@ configs:
       port = "80"
       tls = "none"
       disable_registration = false
-      autoregister = false
       use_header = false
 
       [logconfig]
@@ -219,23 +247,28 @@ services:
     ports:
       - "${HOST_IP}:53:53/udp"
       - "${HOST_IP}:53:53/tcp"
+      - "${HOST_IP}:8081:8081/tcp"
     environment:
       - DOMAIN=${DOMAIN}
       - HOST_IP=${HOST_IP}
       - DNS_UPSTREAM=${DNS_UPSTREAM:-1.1.1.1}
       - DNS_AUTHORITATIVE=${DNS_AUTHORITATIVE:-true}
       - ACME_DNS_ENABLED=${ACME_DNS_ENABLED:-false}
+      - DOMAINS=${DOMAINS:-}
+      - TRAEFIK_POLL=${TRAEFIK_POLL:-10s}
+      - TRAEFIK_MAX_FAILURES=${TRAEFIK_MAX_FAILURES:-3}
       - HOSTS_RELOAD=${HOSTS_RELOAD:-15s}
       - ZONE_RELOAD=${ZONE_RELOAD:-30s}
       - DOCKERGEN_WAIT=${DOCKERGEN_WAIT:-5s:30s}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - dns_state:/var/lib/dns-resolver
     networks:
       - dns-net
 
-  # Optional — remove if ACME DNS-01 is not needed.
+  # Internal only: no ports are published. Remove if ACME_DNS_ENABLED is not used.
   acme-dns:
-    image: joohoi/acme-dns:latest
+    image: joohoi/acme-dns:v2.0.2
     container_name: acme-dns
     restart: unless-stopped
     configs:
@@ -260,13 +293,15 @@ dig @<HOST_IP> anything.home.example.com +short
 # → <HOST_IP>
 ```
 
-**Verify container name resolution:**
+**Verify container name resolution** (fully qualified, the local zone is appended):
 
 ```bash
 # With a running container named "myapp":
-dig @<HOST_IP> myapp +short
+dig @<HOST_IP> myapp.home.example.com +short
 # → <container-IP>
 ```
+
+A bare `myapp` is not resolved.
 
 **Verify external resolution still works:**
 
@@ -284,7 +319,9 @@ labels:
   - "traefik.http.routers.myapp.rule=Host(`myapp.home.example.com`)"
 ```
 
-Point your client's DNS to `HOST_IP`, then open `https://myapp.home.example.com` — Traefik receives the request via the wildcard zone and routes it by the `Host()` header.
+Point your client's DNS to `HOST_IP`, then open `https://myapp.home.example.com`. Traefik receives the request via the wildcard zone and routes it by the `Host()` header.
+
+**Registry tests (Rust crate):** from `registry/`, run `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` and `cargo deny check`.
 
 ---
 
@@ -305,18 +342,22 @@ Docker will automatically pull the correct variant for your host.
 ## How it works
 
 1. On startup, `entrypoint.sh` validates `DOMAIN` and `HOST_IP`, then generates:
-   - `/etc/coredns/Corefile` — CoreDNS configuration via `envsubst`
    - `/etc/coredns/zones/db.<DOMAIN>` — authoritative SOA / NS / A / wildcard zone file
+   - `/etc/coredns/zones/db.<zone>` for each zone of `DOMAINS`, through `dns-registry init`, before CoreDNS starts
+   - `/etc/coredns/Corefile` — CoreDNS configuration via `envsubst`, plus one block per `DOMAINS` zone
    - `/etc/coredns/hosts` — empty seed file, populated at runtime
 
 2. **docker-gen** starts in the background, watches `/var/run/docker.sock`, and rewrites `/etc/coredns/hosts` on every container start or stop (`DOCKERGEN_WAIT` debounce, default `5s:30s`).
 
-3. **CoreDNS** starts and serves:
+3. **dns-registry** (`dns-registry serve`) polls each Traefik endpoint of `DOMAINS` every `TRAEFIK_POLL`, publishes the hosts they report as A records, serves the ACME storage and TXT update proxy on port `8081`, and exposes `/healthz`. Its state (ACME accounts, endpoint states, zone serials) is stored in the `dns_state` volume.
+
+4. **CoreDNS** starts and serves:
    - `*.DOMAIN` → `HOST_IP` (wildcard zone, Traefik routes by `Host()` header)
-   - Container names → container IPs (via hosts file, reloaded every `HOSTS_RELOAD`, default `15s`)
+   - Container names (`<name>.<DOMAIN>`) → container IPs (via hosts file, reloaded every `HOSTS_RELOAD`, default `15s`)
+   - Hosts of `DOMAINS` zones → the endpoint IP that reports them; other names in those zones → `NXDOMAIN`
    - All other queries → upstream resolver (default: `1.1.1.1`)
 
-4. Both processes run under the same entrypoint script. A shared `trap` on `SIGTERM`/`SIGINT` ensures a clean shutdown of both processes when the container stops.
+5. All processes run under the same entrypoint script. A shared `trap` on `SIGTERM`/`SIGINT` forwards the signal to every process and waits for them.
 
 ---
 
