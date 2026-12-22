@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## v0.3.1 — 2026-12-22
 
 ### Added
 
@@ -20,6 +20,7 @@ All notable changes to this project are documented in this file.
 - docker-gen `latest` → `0.18.0`.
 - acme-dns `latest` → `v2.0.2`.
 - Base image Alpine `3.21` → `3.24.4` (3.21 reached end of support).
+- Image platforms: `linux/arm/v7` is no longer published; the image supports `linux/amd64` and `linux/arm64`. The pinned Rust builder image has no `linux/arm/v7` variant.
 - Multi-stage Dockerfile: the registry is built from `registry/Cargo.lock` with `--locked`.
 - Entrypoint: `dns-registry init` writes the `DOMAINS` zone files before CoreDNS starts; `dns-registry serve` runs with CoreDNS and docker-gen; SIGTERM/SIGINT are forwarded to all three.
 - Compose: container healthcheck on `/healthz`; `dns_state` volume.
@@ -65,6 +66,8 @@ All notable changes to this project are documented in this file.
 ## Migration
 
 ### Existing installs
+
+Hosts on 32-bit ARM (`linux/arm/v7`, Raspberry Pi 2/3 with a 32-bit OS) stay on the previous release: the image now targets `linux/amd64` and `linux/arm64` only.
 
 Installs without ACME DNS-01 keep their environment values. With `DOMAINS` empty the registry runs and publishes nothing. Upgrading the image changes the pinned CoreDNS and docker-gen versions: validate the Corefile and hosts template after upgrade.
 
