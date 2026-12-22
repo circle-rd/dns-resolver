@@ -18,3 +18,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Plans
+.kilo/*
+!.kilo/plans/
+!.kilo/plans/**

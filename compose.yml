@@ -7,7 +7,10 @@
 # To enable ACME DNS-01 challenge support:
 #   1. Set ACME_DNS_ENABLED=true in your .env
 #   2. Keep the acme-dns service below (or remove it if not needed)
-#   3. Point Traefik's lego acmedns provider to http://acme-dns:80
+#   3. Point Traefik lego (ACME_DNS_API_BASE) at the registry, see the ACME guide
+#      The registry serves the DOMAINS zones only: DOMAIN certificates are not covered (see CHANGELOG).
+#
+# Registry state (ACME accounts, endpoint state, zone serials) lives in the dns_state volume.
 #
 # Prerequisites:
 #   - A .env file with DOMAIN, HOST_IP (and optionally DNS_UPSTREAM,
@@ -18,6 +21,7 @@
 
 volumes:
   acme_dns_data:
+  dns_state:
 
 configs:
   acme_dns_config:
@@ -31,7 +35,7 @@ configs:
       debug = false
 
       [database]
-      engine = "sqlite3"
+      engine = "sqlite"
       connection = "/var/lib/acme-dns/acme-dns.db"
 
       [api]
@@ -39,7 +43,6 @@ configs:
       port = "80"
       tls = "none"
       disable_registration = false
-      autoregister = false
       use_header = false
 
       [logconfig]
@@ -50,6 +53,10 @@ configs:
 networks:
   dns-net:
     name: dns-net
+  # Private to the resolver and acme-dns. Internal: no route outside the host.
+  acme-net:
+    name: dns-acme-net
+    internal: true
 
 x-logging: &logging
   driver: "json-file"
@@ -62,7 +69,8 @@ x-restart: &restart
 
 services:
 
-  # Internal DNS resolver with automatic container discovery.
+  # Internal DNS resolver with automatic container discovery and the zone registry.
+  # DOMAINS (optional) serves extra zones, e.g. DOMAINS="a.com=192.168.1.10,192.168.10.13:8080".
   # All *.${DOMAIN} queries resolve to ${HOST_IP}; Traefik routes
   # each request to the correct service via the Host() header.
   # When ACME_DNS_ENABLED=true, forwards auth.${DOMAIN} to the acme-dns sidecar.
@@ -74,23 +82,37 @@ services:
     ports:
       - "${HOST_IP}:53:53/udp"
       - "${HOST_IP}:53:53/tcp"
+      # Registry: Traefik API polling is outbound; this port serves lego storage, TXT updates and /healthz.
+      - "${HOST_IP}:${REGISTRY_PORT:-8081}:${REGISTRY_PORT:-8081}/tcp"
     environment:
       - DOMAIN=${DOMAIN}
       - HOST_IP=${HOST_IP}
       - DNS_UPSTREAM=${DNS_UPSTREAM:-1.1.1.1}
       - DNS_AUTHORITATIVE=${DNS_AUTHORITATIVE:-true}
       - ACME_DNS_ENABLED=${ACME_DNS_ENABLED:-false}
+      - DOMAINS=${DOMAINS:-}
+      - TRAEFIK_POLL=${TRAEFIK_POLL:-10s}
+      - TRAEFIK_MAX_FAILURES=${TRAEFIK_MAX_FAILURES:-3}
+      - REGISTRY_PORT=${REGISTRY_PORT:-8081}
+      - ACME_DNS_UPSTREAM=${ACME_DNS_UPSTREAM:-http://acme-dns:80}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - dns_state:/var/lib/dns-resolver
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:${REGISTRY_PORT:-8081}/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     networks:
       - dns-net
+      - acme-net
 
-  # ACME DNS-01 challenge sidecar.
-  # Exposes a REST API (port 80) for writing _acme-challenge TXT records,
-  # and a DNS server (port 53) that serves them to the internal CA.
-  # Remove this service if ACME_DNS_ENABLED is not needed.
+  # ACME DNS-01 challenge sidecar. Internal only: nothing is published, and it is attached to acme-net
+  # alone, so Traefik cannot reach it. Only the dns service (registry) calls its REST API (port 80);
+  # the DNS server (port 53) answers auth.${DOMAIN} through the CoreDNS forward.
+  # Remove if ACME_DNS_ENABLED is not used.
   acme-dns:
-    image: joohoi/acme-dns:latest
+    image: joohoi/acme-dns:v2.0.2
     container_name: acme-dns
     <<: *restart
     logging: *logging
@@ -100,4 +122,4 @@ services:
     volumes:
       - acme_dns_data:/var/lib/acme-dns
     networks:
-      - dns-net
+      - acme-net
