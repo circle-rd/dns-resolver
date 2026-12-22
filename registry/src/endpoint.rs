@@ -39,7 +39,7 @@ impl EndpointState {
                     Self::Degraded { hosts, failures } => (hosts, failures),
                     Self::Removed { failures } => {
                         return Self::Removed {
-                            failures: failures.saturating_add(1),
+                            failures: failures.min(max_failures),
                         };
                     }
                 };
@@ -120,5 +120,12 @@ mod tests {
         let state = EndpointState::Pending.apply(fail(), 1);
         assert_eq!(state.label(), "removed");
         assert_eq!(state.failures(), 1);
+    }
+
+    #[test]
+    fn removed_failure_count_is_capped_so_state_is_stable() {
+        let removed = EndpointState::Removed { failures: 3 };
+        let next = removed.clone().apply(fail(), 3);
+        assert_eq!(next, removed);
     }
 }

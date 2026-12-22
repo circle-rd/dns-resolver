@@ -57,6 +57,7 @@ pub async fn serve(config: Arc<Config>) -> Result<(), RegistryError> {
     let app = http::router(AppState {
         handle: handle.clone(),
         acme,
+        provisioning: http::Provisioning::default(),
     });
     let mut http_shutdown = shutdown_rx.clone();
     tasks.spawn(async move {

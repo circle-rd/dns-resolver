@@ -17,11 +17,11 @@ use axum::routing::{get, post};
 use registry::acme_dns::AcmeDnsClient;
 use registry::actor::{self, bootstrap};
 use registry::config::{Config, Paths};
-use registry::http::{self, AppState};
+use registry::http::{self, AppState, Provisioning};
 use registry::poll;
 use registry::traefik::TraefikClient;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 const USER: &str = "user-1";
 const PASS: &str = "pw-secret";
@@ -52,10 +52,14 @@ async fn routers(State(fail): State<Arc<AtomicBool>>) -> Response {
 #[derive(Clone)]
 struct AcmeMock {
     registers: Arc<AtomicUsize>,
+    gate: Option<Arc<Notify>>,
 }
 
 async fn acme_register(State(mock): State<AcmeMock>) -> Response {
     mock.registers.fetch_add(1, Ordering::SeqCst);
+    if let Some(gate) = &mock.gate {
+        gate.notified().await;
+    }
     json(REGISTER_BODY)
 }
 
@@ -84,6 +88,7 @@ async fn serve(app: Router) -> SocketAddr {
 struct Harness {
     base: String,
     client: reqwest::Client,
+    dir: PathBuf,
     zone_file: PathBuf,
     state_file: PathBuf,
     traefik_fail: Arc<AtomicBool>,
@@ -91,10 +96,25 @@ struct Harness {
     _shutdown: watch::Sender<bool>,
 }
 
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl Harness {
     /// Starts a mock Traefik (endpoint of zone a.com on 127.0.0.1), an optional mock acme-dns
     /// and the registry stack. `acme` is the acme-dns upstream URL the registry uses.
     async fn start(use_mock_acme: bool, max_failures: u32) -> Self {
+        Self::start_with_gate(use_mock_acme, max_failures, None).await
+    }
+
+    /// Like `start`, with mock acme-dns registrations that wait for `gate` before answering.
+    async fn start_with_gate(
+        use_mock_acme: bool,
+        max_failures: u32,
+        gate: Option<Arc<Notify>>,
+    ) -> Self {
         let traefik_fail = Arc::new(AtomicBool::new(false));
         let traefik_addr = serve(
             Router::new()
@@ -110,6 +130,7 @@ impl Harness {
                     .route("/update", post(acme_update))
                     .with_state(AcmeMock {
                         registers: registers.clone(),
+                        gate,
                     }),
             )
             .await;
@@ -164,6 +185,7 @@ impl Harness {
         let app = http::router(AppState {
             handle,
             acme: AcmeDnsClient::new(&config.acme_dns_upstream).expect("acme client"),
+            provisioning: Provisioning::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let registry_addr = listener.local_addr().expect("addr");
@@ -181,6 +203,7 @@ impl Harness {
                 .no_proxy()
                 .build()
                 .expect("client"),
+            dir,
             zone_file,
             state_file,
             traefik_fail,
@@ -322,4 +345,53 @@ async fn unreachable_endpoint_is_withdrawn_after_max_failures() {
     h.wait_withdrawn().await;
     assert!(!h.zone_text().contains("svc.a.com. 300 IN A"));
     assert_eq!(h.get("/acme/svc.a.com").await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_first_requests_register_once() {
+    let gate = Arc::new(Notify::new());
+    let h = Harness::start_with_gate(true, 3, Some(gate.clone())).await;
+    h.wait_published().await;
+
+    let url = format!("{}/acme/svc.a.com", h.base);
+    let client = h.client.clone();
+    let first =
+        tokio::spawn(async move { client.get(url).send().await.expect("request").status() });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.registers.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "first registration never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let second = tokio::time::timeout(Duration::from_secs(5), h.get("/acme/svc.a.com"))
+        .await
+        .expect("second request must not wait for the first registration");
+    assert_eq!(second.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    gate.notify_one();
+    assert_eq!(first.await.expect("join"), StatusCode::OK);
+    assert_eq!(
+        h.registers.load(Ordering::SeqCst),
+        1,
+        "one acme-dns account"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_too_long_for_challenge_name_is_refused_before_provisioning() {
+    let h = Harness::start(true, 3).await;
+    h.wait_published().await;
+    let host = [
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(46),
+    ]
+    .join(".");
+    let (status, _) = h.get(&format!("/acme/{host}")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(h.registers.load(Ordering::SeqCst), 0);
 }

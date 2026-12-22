@@ -10,6 +10,10 @@ pub const TXT_LEN: usize = 43;
 
 const MAX_FQDN_LEN: usize = 253;
 const MAX_LABEL_LEN: usize = 63;
+const CHALLENGE_PREFIX: &str = "_acme-challenge.";
+/// `hostmaster.` (the SOA rname) is the longest prefix added to a zone: a zone above this length
+/// makes the derived names exceed 253 characters.
+const MAX_ZONE_LEN: usize = MAX_FQDN_LEN - "hostmaster.".len();
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -29,6 +33,14 @@ impl Fqdn {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Refuses a host whose `_acme-challenge.` owner name would exceed the DNS length limit.
+    pub fn ensure_challenge_room(&self) -> Result<(), RegistryError> {
+        if CHALLENGE_PREFIX.len() + self.0.len() > MAX_FQDN_LEN {
+            return Err(invalid("fqdn", "host too long for its ACME challenge name"));
+        }
+        Ok(())
     }
 }
 
@@ -77,11 +89,23 @@ impl ZoneName {
         if !fqdn.as_str().contains('.') {
             return Err(invalid("zone", "zone needs at least two labels"));
         }
+        if fqdn.as_str().len() > MAX_ZONE_LEN {
+            return Err(invalid(
+                "zone",
+                "zone name too long for its SOA and NS names",
+            ));
+        }
         Ok(Self(fqdn))
     }
 
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// The authoritative nameserver host published by the registry (`ns.<zone>`). Traefik hosts
+    /// never publish it.
+    pub fn nameserver(&self) -> Fqdn {
+        Fqdn(format!("ns.{}", self.as_str()))
     }
 
     pub fn covers(&self, name: &Fqdn) -> bool {
@@ -230,5 +254,41 @@ impl TxtValue {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::{Fqdn, ZoneName};
+
+    fn long_name(labels: &[usize]) -> String {
+        labels
+            .iter()
+            .map(|len| "a".repeat(*len))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    #[test]
+    fn challenge_owner_must_fit_the_dns_limit() {
+        let fits = Fqdn::parse(&long_name(&[63, 63, 63, 45])).expect("host");
+        assert_eq!(fits.as_str().len(), 237);
+        assert!(fits.ensure_challenge_room().is_ok());
+        let too_long = Fqdn::parse(&long_name(&[63, 63, 63, 46])).expect("host");
+        assert!(too_long.ensure_challenge_room().is_err());
+    }
+
+    #[test]
+    fn zone_must_leave_room_for_soa_names() {
+        let fits = ZoneName::parse(&long_name(&[63, 63, 63, 50])).expect("zone");
+        assert_eq!(fits.as_str().len(), 242);
+        assert!(ZoneName::parse(&long_name(&[63, 63, 63, 51])).is_err());
+    }
+
+    #[test]
+    fn nameserver_host_is_ns_under_zone() {
+        let zone = ZoneName::parse("a.com").expect("zone");
+        assert_eq!(zone.nameserver().as_str(), "ns.a.com");
     }
 }

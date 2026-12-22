@@ -75,14 +75,16 @@ impl AcmeDnsClient {
             .json()
             .await
             .map_err(|e| upstream_error(format!("invalid register response: {e}")))?;
-        if body.username.is_empty() || body.subdomain.is_empty() {
+        if body.username.is_empty() || body.password.is_empty() || body.subdomain.is_empty() {
             return Err(upstream_error("register response incomplete".to_owned()));
         }
+        let fulldomain = Fqdn::parse(&body.fulldomain)
+            .map_err(|e| upstream_error(format!("invalid register response: {e}")))?;
         Ok(RegisteredAccount {
             username: body.username,
             password: SecretString::from(body.password),
             subdomain: body.subdomain,
-            fulldomain: Fqdn::parse(&body.fulldomain)?,
+            fulldomain,
         })
     }
 

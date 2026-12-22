@@ -76,6 +76,9 @@ pub fn report_hosts(endpoint: Endpoint, zone: &ZoneName, routers: &[RouterDto]) 
         };
         for raw in arguments {
             match Fqdn::parse(&raw) {
+                Ok(host) if host == zone.nameserver() => {
+                    tracing::warn!(%endpoint, zone = %zone, "reserved nameserver host ignored");
+                }
                 Ok(host) if zone.covers(&host) => {
                     accepted.insert(host);
                 }

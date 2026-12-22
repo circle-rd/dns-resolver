@@ -120,9 +120,9 @@ pub fn parse_domains(raw: &str, domain: &ZoneName) -> Result<Vec<ZoneConfig>, Re
             .ok_or_else(|| cfg(format!("entry '{segment}' has no '='")))?;
         let zone = ZoneName::parse(zone_raw.trim()).map_err(|e| var_error("DOMAINS", e))?;
 
-        if zone == *domain {
+        if zone.covers_zone(domain) || domain.covers_zone(&zone) {
             return Err(cfg(format!(
-                "zone {zone} equals DOMAIN; the local zone must not be listed"
+                "zone {zone} overlaps DOMAIN {domain}; the local zone must not be listed, nor nested with it"
             )));
         }
         if zones.iter().any(|z| z.zone == zone) {

@@ -155,4 +155,20 @@ fn account_is_not_created_for_unpublished_host() {
             .lookup(source("10.0.0.5"), &fqdn("svc.a.com"))
             .is_err()
     );
+    assert!(registry.to_file().accounts.is_empty());
+}
+
+#[test]
+fn reserved_nameserver_host_is_not_published() {
+    let zone = ZoneName::parse("a.com").expect("zone");
+    let endpoint = Endpoint::parse("10.0.0.5:8080").expect("endpoint");
+    let hosts = report_hosts(
+        endpoint,
+        &zone,
+        &[router("Host(`ns.a.com`) || Host(`svc.a.com`)", "enabled")],
+    );
+    assert_eq!(
+        hosts.into_iter().map(|h| h.to_string()).collect::<Vec<_>>(),
+        vec!["svc.a.com"]
+    );
 }

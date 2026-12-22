@@ -34,6 +34,15 @@ pub async fn run_endpoint(
                 Err(err) => PollOutcome::Failed(err.to_string()),
             },
         };
-        handle.poll(endpoint, outcome).await?;
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = handle.poll(endpoint, outcome) => result,
+        };
+        match accepted {
+            Ok(()) => {}
+            Err(RegistryError::Stopped) if *shutdown.borrow() => return Ok(()),
+            Err(err) => return Err(err),
+        }
     }
 }

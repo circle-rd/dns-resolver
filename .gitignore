@@ -20,4 +20,6 @@ Thumbs.db
 *.log
 
 # Plans
-.kilo/
+.kilo/*
+!.kilo/plans/
+!.kilo/plans/**

@@ -21,13 +21,23 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), RegistryError> {
-    let command = std::env::args().nth(1);
+    let mode = match std::env::args().skip(1).collect::<Vec<String>>().as_slice() {
+        [command] if command == "init" => Mode::Init,
+        [command] if command == "serve" => Mode::Serve,
+        _ => {
+            return Err(RegistryError::Config(
+                "usage: dns-registry <init|serve>".to_owned(),
+            ));
+        }
+    };
     let config = Arc::new(Config::from_env()?);
-    match command.as_deref() {
-        Some("init") => runtime::init(config).await,
-        Some("serve") => runtime::serve(config).await,
-        _ => Err(RegistryError::Config(
-            "usage: dns-registry <init|serve>".to_owned(),
-        )),
+    match mode {
+        Mode::Init => runtime::init(config).await,
+        Mode::Serve => runtime::serve(config).await,
     }
+}
+
+enum Mode {
+    Init,
+    Serve,
 }

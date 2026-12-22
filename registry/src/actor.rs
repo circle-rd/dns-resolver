@@ -146,6 +146,7 @@ pub async fn bootstrap(config: Arc<Config>) -> Result<Registry, RegistryError> {
     let mut registry = Registry::restore(config.clone(), file)?;
     let zones = registry.configured_zones();
     registry.bump(&zones, now_serial()?)?;
+    state::save(&config.paths.state_file, registry.to_file()).await?;
 
     let zone_dir = config.paths.zone_dir.clone();
     run_blocking("create zone directory", move || {
@@ -164,7 +165,6 @@ pub async fn bootstrap(config: Arc<Config>) -> Result<Registry, RegistryError> {
         write_atomic(&fragment_path, fragment.as_bytes(), 0o644)
     })
     .await?;
-    state::save(&config.paths.state_file, registry.to_file()).await?;
     tracing::info!(zones = zones.len(), "zone files written");
     Ok(registry)
 }

@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -11,12 +13,50 @@ use serde::{Deserialize, Serialize};
 use crate::acme_dns::{AcmeDnsClient, UpdateBody};
 use crate::actor::RegistryHandle;
 use crate::error::{RegistryError, invalid};
+use crate::registry::Account;
 use crate::types::{Fqdn, SourceIp, TxtValue};
 
 #[derive(Clone)]
 pub struct AppState {
     pub handle: RegistryHandle,
     pub acme: AcmeDnsClient,
+    pub provisioning: Provisioning,
+}
+
+/// Hosts whose acme-dns account is being registered. A second first request for the same host
+/// is refused while the first one is in flight, so no orphan account is created upstream.
+/// The lock is held only to insert or remove a name, never across an await.
+#[derive(Clone, Default)]
+pub struct Provisioning {
+    hosts: Arc<Mutex<BTreeSet<Fqdn>>>,
+}
+
+pub struct Claim {
+    hosts: Arc<Mutex<BTreeSet<Fqdn>>>,
+    host: Fqdn,
+}
+
+impl Provisioning {
+    fn claim(&self, host: &Fqdn) -> Result<Claim, RegistryError> {
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        if !hosts.insert(host.clone()) {
+            return Err(RegistryError::Upstream {
+                service: "acme-dns",
+                detail: "registration already in progress".to_owned(),
+            });
+        }
+        Ok(Claim {
+            hosts: self.hosts.clone(),
+            host: host.clone(),
+        })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        hosts.remove(&self.host);
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -76,12 +116,10 @@ async fn storage(
         });
     }
     let host = Fqdn::parse(&raw)?;
+    host.ensure_challenge_room()?;
     let account = match app.handle.lookup(ip, host.clone()).await? {
         Some(account) => account,
-        None => {
-            let registered = app.acme.register().await?;
-            app.handle.register(ip, host, registered).await?
-        }
+        None => provision(&app, ip, host).await?,
     };
     json_response(&StorageView {
         username: &account.username,
@@ -90,6 +128,21 @@ async fn storage(
         subdomain: &account.subdomain,
         allowfrom: [],
     })
+}
+
+/// Registers the host on acme-dns unless a concurrent request did so first: the account is
+/// looked up again once the claim is held.
+async fn provision(
+    app: &AppState,
+    ip: SourceIp,
+    host: Fqdn,
+) -> Result<Arc<Account>, RegistryError> {
+    let _claim = app.provisioning.claim(&host)?;
+    if let Some(account) = app.handle.lookup(ip, host.clone()).await? {
+        return Ok(account);
+    }
+    let registered = app.acme.register().await?;
+    app.handle.register(ip, host, registered).await
 }
 
 #[derive(Deserialize)]

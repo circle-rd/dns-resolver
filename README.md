@@ -120,7 +120,7 @@ The startup refuses an invalid `DOMAINS`: duplicate or nested zones, a zone equa
 
 ## ACME DNS-01 challenge
 
-The registry issues the `_acme-challenge` CNAME for each certified host and forwards the TXT updates from Traefik to an internal **acme-dns** sidecar. Traefik only needs two variables, and they point at the registry, not at acme-dns. Accounts are created automatically: no manual CNAME is needed.
+The registry issues the `_acme-challenge` CNAME for each certified host and forwards the TXT updates from Traefik to an internal **acme-dns** sidecar. Traefik only needs two variables, and they point at the registry, not at acme-dns. Accounts are created automatically: no manual CNAME is needed. The scope is the `DOMAINS` zones: certificates of the `DOMAIN` zone itself are not covered yet (see the CHANGELOG known limitations).
 
 ### How it works
 
@@ -238,6 +238,10 @@ configs:
 networks:
   dns-net:
     name: dns-net
+  # Private to the resolver and acme-dns. Internal: no route outside the host.
+  acme-net:
+    name: dns-acme-net
+    internal: true
 
 services:
   dns:
@@ -265,8 +269,10 @@ services:
       - dns_state:/var/lib/dns-resolver
     networks:
       - dns-net
+      - acme-net
 
-  # Internal only: no ports are published. Remove if ACME_DNS_ENABLED is not used.
+  # Internal only: no ports are published, and it is attached to acme-net alone (not reachable from Traefik).
+  # Remove if ACME_DNS_ENABLED is not used.
   acme-dns:
     image: joohoi/acme-dns:v2.0.2
     container_name: acme-dns
@@ -277,7 +283,7 @@ services:
     volumes:
       - acme_dns_data:/var/lib/acme-dns
     networks:
-      - dns-net
+      - acme-net
 ```
 
 > Binding port 53 to `${HOST_IP}` instead of `0.0.0.0` avoids conflicts with `systemd-resolved` on Linux hosts.

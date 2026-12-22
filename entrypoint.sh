@@ -63,9 +63,13 @@ export ACME_DNS_BLOCK
 # envsubst is called with an explicit variable list so that DNS zone
 # directives starting with $ (e.g. $TTL, $ORIGIN) are NOT substituted.
 mkdir -p /etc/coredns/zones
+ZONE_FILE="/etc/coredns/zones/db.${DOMAIN}"
+ZONE_TMP="/etc/coredns/zones/.db.${DOMAIN}.tmp"
 envsubst '${DOMAIN} ${HOST_IP} ${SERIAL}' \
     < /templates/zone.template \
-    > "/etc/coredns/zones/db.${DOMAIN}"
+    > "${ZONE_TMP}"
+sync
+mv "${ZONE_TMP}" "${ZONE_FILE}"
 
 # ── Zone files of DOMAINS ──────────────────────────────────────────────────
 # Written before CoreDNS starts. Writes /etc/coredns/zones.conf (server blocks), appended below.
@@ -85,28 +89,78 @@ echo "=== Generated Corefile ==="
 cat /etc/coredns/Corefile
 echo "=========================="
 
-# Start docker-gen in the background — watches Docker socket and rewrites the
-# hosts file on every container start/stop (debounce set by DOCKERGEN_WAIT).
-docker-gen -watch -wait "${DOCKERGEN_WAIT}" /templates/hosts.tmpl /etc/coredns/hosts &
-DOCKER_GEN_PID=$!
-echo "docker-gen started (PID ${DOCKER_GEN_PID})"
+# ── Process supervision ────────────────────────────────────────────────────
+# Each child runs under a wrapper that forwards SIGTERM / SIGINT to it and reports its exit status
+# on the FIFO read below. The first child to exit stops the two others, and its status becomes the
+# container status.
+RUN_DIR=/run/dns-resolver
+EVENTS="${RUN_DIR}/exit-events"
+mkdir -p "${RUN_DIR}"
+rm -f "${EVENTS}"
+mkfifo "${EVENTS}"
+exec 3<>"${EVENTS}"
+rm -f "${EVENTS}"
 
-# Start the registry: polls Traefik, serves zone updates and the ACME storage API.
-dns-registry serve &
-REGISTRY_PID=$!
-echo "dns-registry started (PID ${REGISTRY_PID})"
+start_child() {
+    name="$1"
+    shift
+    (
+        "$@" 3>&- &
+        child=$!
+        trap 'kill -TERM "${child}" 2>/dev/null' TERM INT
+        status=0
+        while :; do
+            if wait "${child}"; then
+                status=0
+            else
+                status=$?
+            fi
+            kill -0 "${child}" 2>/dev/null || break
+        done
+        printf '%s %s\n' "${name}" "${status}" >&3
+    ) &
+}
 
-# Start CoreDNS in the background so we can capture its PID.
-coredns -conf /etc/coredns/Corefile &
-COREDNS_PID=$!
-echo "coredns started (PID ${COREDNS_PID})"
-
-# Forward SIGTERM / SIGINT to every child process, then wait for all of them to exit.
 terminate() {
+    if [ -n "${STOPPING}" ]; then
+        return 0
+    fi
+    STOPPING=1
     kill -TERM "${DOCKER_GEN_PID}" "${REGISTRY_PID}" "${COREDNS_PID}" 2>/dev/null || true
 }
 trap terminate TERM INT
 
-wait "${COREDNS_PID}" || true
-wait "${REGISTRY_PID}" || true
-wait "${DOCKER_GEN_PID}" || true
+# Start docker-gen — watches Docker socket and rewrites the hosts file on every container start/stop
+# (debounce set by DOCKERGEN_WAIT).
+start_child docker-gen docker-gen -watch -wait "${DOCKERGEN_WAIT}" /templates/hosts.tmpl /etc/coredns/hosts
+DOCKER_GEN_PID=$!
+echo "docker-gen started (PID ${DOCKER_GEN_PID})"
+
+# Start the registry: polls Traefik, serves zone updates and the ACME storage API.
+start_child dns-registry dns-registry serve
+REGISTRY_PID=$!
+echo "dns-registry started (PID ${REGISTRY_PID})"
+
+start_child coredns coredns -conf /etc/coredns/Corefile
+COREDNS_PID=$!
+echo "coredns started (PID ${COREDNS_PID})"
+
+REPORTED=0
+EXIT_STATUS=0
+while [ "${REPORTED}" -lt 3 ]; do
+    # Interrupted by a trapped signal: read again.
+    if ! read -r CHILD_NAME CHILD_STATUS <&3; then
+        continue
+    fi
+    REPORTED=$((REPORTED + 1))
+    echo "${CHILD_NAME} exited with status ${CHILD_STATUS}"
+    if [ "${REPORTED}" -eq 1 ]; then
+        # A crash sets the container status. A requested stop exits 0.
+        if [ -z "${STOPPING}" ]; then
+            EXIT_STATUS="${CHILD_STATUS}"
+        fi
+        terminate
+    fi
+done
+wait "${DOCKER_GEN_PID}" "${REGISTRY_PID}" "${COREDNS_PID}" 2>/dev/null || true
+exit "${EXIT_STATUS}"

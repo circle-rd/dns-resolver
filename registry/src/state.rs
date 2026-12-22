@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
@@ -43,7 +44,7 @@ pub struct ZoneRecord {
     pub serial: Serial,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct AccountRecord {
     pub host: crate::types::Fqdn,
     pub zone: ZoneName,
@@ -51,6 +52,19 @@ pub struct AccountRecord {
     pub password: String,
     pub subdomain: String,
     pub fulldomain: crate::types::Fqdn,
+}
+
+impl fmt::Debug for AccountRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountRecord")
+            .field("host", &self.host)
+            .field("zone", &self.zone)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("subdomain", &self.subdomain)
+            .field("fulldomain", &self.fulldomain)
+            .finish()
+    }
 }
 
 pub async fn load(path: &Path) -> Result<StateFile, RegistryError> {
@@ -78,4 +92,26 @@ pub async fn save(path: &Path, file: StateFile) -> Result<(), RegistryError> {
         write_atomic(&path, &bytes, 0o600)
     })
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::AccountRecord;
+    use crate::types::{Fqdn, ZoneName};
+
+    #[test]
+    fn debug_output_redacts_password() {
+        let record = AccountRecord {
+            host: Fqdn::parse("svc.a.com").expect("host"),
+            zone: ZoneName::parse("a.com").expect("zone"),
+            username: "user".to_owned(),
+            password: "pw-secret-value".to_owned(),
+            subdomain: "sub".to_owned(),
+            fulldomain: Fqdn::parse("sub.auth.lab.lan").expect("fqdn"),
+        };
+        let text = format!("{record:?}");
+        assert!(!text.contains("pw-secret-value"));
+        assert!(text.contains("<redacted>"));
+    }
 }

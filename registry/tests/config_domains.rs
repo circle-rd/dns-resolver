@@ -19,6 +19,14 @@ fn valid_grammar_with_ports_and_multiple_zones() {
 }
 
 #[test]
+fn zone_overlapping_domain_by_parent_is_refused() {
+    let local = ZoneName::parse("home.lab.lan").expect("zone");
+    assert!(parse_domains("lab.lan=10.0.0.5", &local).is_err());
+    assert!(parse_domains("a.home.lab.lan=10.0.0.5", &local).is_err());
+    assert!(parse_domains("other.lan=10.0.0.5", &local).is_ok());
+}
+
+#[test]
 fn empty_domains_means_no_zones() {
     assert!(parse_domains("  ", &domain()).expect("empty").is_empty());
 }
@@ -39,6 +47,7 @@ fn invalid_domains_are_refused() {
         "lan=10.0.0.5",
         "a.com=not-an-ip",
         "a.com=2001:db8::1",
+        "a.lab.lan=10.0.0.5",
     ];
     for case in cases {
         assert!(parse_domains(case, &domain()).is_err(), "accepted: {case}");
