@@ -40,11 +40,25 @@ fn is_matcher_start(bytes: &[u8], start: usize) -> bool {
 }
 
 fn skip_quoted(bytes: &[u8], open: usize, quote: u8) -> Result<usize, RegistryError> {
-    bytes[open + 1..]
-        .iter()
-        .position(|b| *b == quote)
-        .map(|offset| open + offset + 2)
-        .ok_or_else(|| invalid("router rule", "unterminated quoted value"))
+    let close = find_closing_quote(bytes, open + 1, quote)
+        .ok_or_else(|| invalid("router rule", "unterminated quoted value"))?;
+    Ok(close + 1)
+}
+
+/// Index of the closing quote for a value opened at `open - 1`. A backslash escapes the next
+/// byte inside a double-quoted value (`"`); backtick values have no escapes.
+fn find_closing_quote(bytes: &[u8], mut index: usize, quote: u8) -> Option<usize> {
+    while let Some(&byte) = bytes.get(index) {
+        if quote == b'"' && byte == b'\\' {
+            index += 2;
+            continue;
+        }
+        if byte == quote {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
 }
 
 fn parse_args(rule: &str, mut index: usize) -> Result<(Vec<String>, usize), RegistryError> {
@@ -58,12 +72,9 @@ fn parse_args(rule: &str, mut index: usize) -> Result<(Vec<String>, usize), Regi
             return Err(malformed());
         }
         let body = index + 1;
-        let close = rule
-            .get(body..)
-            .and_then(|tail| tail.find(quote as char))
-            .ok_or_else(malformed)?;
-        values.push(rule[body..body + close].to_owned());
-        index = skip_spaces(bytes, body + close + 1);
+        let close = find_closing_quote(bytes, body, quote).ok_or_else(malformed)?;
+        values.push(rule[body..close].to_owned());
+        index = skip_spaces(bytes, close + 1);
         match bytes.get(index) {
             Some(b',') => index += 1,
             Some(b')') => return Ok((values, index + 1)),
@@ -141,5 +152,19 @@ mod tests {
     #[test]
     fn unterminated_quote_is_refused() {
         assert!(host_arguments("PathPrefix(`/x) && Host(`a.a.com`)").is_err());
+    }
+
+    #[test]
+    fn escaped_quote_in_double_quoted_value_is_not_a_closer() {
+        let rule = r#"Header(`X-Note`, "say \"Host(x\"") && Host(`a.a.com`)"#;
+        let hosts = host_arguments(rule).expect("rule");
+        assert_eq!(hosts, vec!["a.a.com"]);
+    }
+
+    #[test]
+    fn escaped_quote_inside_host_argument_ends_at_the_real_closer() {
+        let rule = r#"Host("a\"b.a.com", "c.a.com")"#;
+        let hosts = host_arguments(rule).expect("rule");
+        assert_eq!(hosts, vec![r#"a\"b.a.com"#, "c.a.com"]);
     }
 }

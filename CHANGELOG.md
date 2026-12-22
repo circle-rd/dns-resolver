@@ -34,7 +34,7 @@ All notable changes to this project are documented in this file.
 - Container names: the hosts file entries are now `<name>.<DOMAIN>`. The previous bare names never matched a query, because the hosts plugin matches fully qualified names only. A bare name is still not resolved; use the qualified name.
 - Entrypoint: the first of CoreDNS, docker-gen or the registry to exit stops the container with its exit status. SIGTERM and SIGINT stop all three and exit `0`.
 - The `DOMAIN` zone file is written atomically (temporary file, sync, rename).
-- Atomic writes never use the zone name as the temporary name: a zone named `*.tmp` is written in place.
+- Atomic writes never use the target path as the temporary name: even zone files ending in `.tmp` are written via a hidden sibling (`.<name>.tmp`), synced, and renamed over the target.
 - Registry startup persists the bumped zone serials before writing zone files, so a restart never reuses a serial.
 - Concurrent first requests for the same host register one acme-dns account. A second request while the first registration is in flight gets `503`.
 - An acme-dns response with an empty password or an invalid `fulldomain` is refused with `503`.
@@ -43,7 +43,7 @@ All notable changes to this project are documented in this file.
 - A Traefik router for the nameserver name `ns.<zone>` is ignored, so the nameserver keeps a single A record.
 - Zones that overlap `DOMAIN` (equal, parent or child) are refused at startup. Zone names above 242 characters are refused, so the derived SOA and NS names stay within the DNS limit.
 - Hosts whose `_acme-challenge.` owner name would exceed 253 characters are refused with `400`.
-- Traefik rules: tabs and newlines between tokens are accepted, and a `Host(` text inside a quoted value is not read as a matcher.
+- Traefik rules: tabs and newlines between tokens are accepted, a `Host(` text inside a quoted value is not read as a matcher, and escaped quotes inside double-quoted values are tracked.
 - Registry arguments are validated before the environment is read.
 - The poll task stops cleanly when SIGTERM arrives during a request to the actor.
 
@@ -71,7 +71,7 @@ Installs without ACME DNS-01 keep their environment values. With `DOMAINS` empty
 Installs that issue certificates through ACME DNS-01 must change their compose file and environment:
 
 1. Add the `dns_state` volume to the `dns` service. It holds the ACME accounts, the endpoint states and the zone serials. Without it, accounts are lost when the container is recreated.
-2. Publish port `8081` on `HOST_IP` for the `dns` service (`"${HOST_IP}:8081:8081/tcp"`), and open it only to the Traefik hosts.
+2. Publish port `${REGISTRY_PORT:-8081}` on `HOST_IP` for the `dns` service (`"${HOST_IP}:${REGISTRY_PORT:-8081}:${REGISTRY_PORT:-8081}/tcp"`), and open it only to the Traefik hosts.
 3. Rename the legacy `ACMEDNS_*` variables to `ACME_DNS_API_BASE` and `ACME_DNS_STORAGE_BASE_URL` (see the ACME guide). Lego ignored the old names.
 4. Attach `acme-dns` to `acme-net` only, and attach the `dns` service to `acme-net` as well (see the compose example). `acme-dns` must not share a network with Traefik.
 5. Certificates of the `DOMAIN` zone are not covered by this migration (see the known limitations). Plan them before changing their Traefik configuration.

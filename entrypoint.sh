@@ -90,9 +90,11 @@ cat /etc/coredns/Corefile
 echo "=========================="
 
 # ── Process supervision ────────────────────────────────────────────────────
-# Each child runs under a wrapper that forwards SIGTERM / SIGINT to it and reports its exit status
-# on the FIFO read below. The first child to exit stops the two others, and its status becomes the
-# container status.
+# Each child runs under a wrapper that installs its TERM/INT trap, reports `started` on the FIFO
+# and then reports its exit status there. The parent signals a wrapper only once its `started`
+# line is read, so a signal can never hit a wrapper before its trap is installed. The first child
+# to exit stops the two others, and its status becomes the container status unless a stop was
+# requested, in which case the container exits 0.
 RUN_DIR=/run/dns-resolver
 EVENTS="${RUN_DIR}/exit-events"
 mkdir -p "${RUN_DIR}"
@@ -105,9 +107,15 @@ start_child() {
     name="$1"
     shift
     (
+        child=
+        stopping=
+        trap 'stopping=1; [ -z "${child}" ] || kill -TERM "${child}" 2>/dev/null || true' TERM INT
+        printf 'started %s\n' "${name}" >&3
         "$@" 3>&- &
         child=$!
-        trap 'kill -TERM "${child}" 2>/dev/null' TERM INT
+        if [ -n "${stopping}" ]; then
+            kill -TERM "${child}" 2>/dev/null || true
+        fi
         status=0
         while :; do
             if wait "${child}"; then
@@ -117,16 +125,17 @@ start_child() {
             fi
             kill -0 "${child}" 2>/dev/null || break
         done
-        printf '%s %s\n' "${name}" "${status}" >&3
+        printf 'exited %s %s\n' "${name}" "${status}" >&3
     ) &
 }
 
+READY_PIDS=
+STOP_REQUESTED=
 terminate() {
-    if [ -n "${STOPPING}" ]; then
-        return 0
-    fi
-    STOPPING=1
-    kill -TERM "${DOCKER_GEN_PID}" "${REGISTRY_PID}" "${COREDNS_PID}" 2>/dev/null || true
+    STOP_REQUESTED=1
+    for pid in ${READY_PIDS}; do
+        kill -TERM "${pid}" 2>/dev/null || true
+    done
 }
 trap terminate TERM INT
 
@@ -145,22 +154,41 @@ start_child coredns coredns -conf /etc/coredns/Corefile
 COREDNS_PID=$!
 echo "coredns started (PID ${COREDNS_PID})"
 
+wrapper_pid() {
+    case "$1" in
+        docker-gen) echo "${DOCKER_GEN_PID}" ;;
+        dns-registry) echo "${REGISTRY_PID}" ;;
+        coredns) echo "${COREDNS_PID}" ;;
+    esac
+}
+
 REPORTED=0
 EXIT_STATUS=0
 while [ "${REPORTED}" -lt 3 ]; do
     # Interrupted by a trapped signal: read again.
-    if ! read -r CHILD_NAME CHILD_STATUS <&3; then
+    if ! read -r EVENT_NAME EVENT_DETAIL EVENT_STATUS <&3; then
         continue
     fi
-    REPORTED=$((REPORTED + 1))
-    echo "${CHILD_NAME} exited with status ${CHILD_STATUS}"
-    if [ "${REPORTED}" -eq 1 ]; then
-        # A crash sets the container status. A requested stop exits 0.
-        if [ -z "${STOPPING}" ]; then
-            EXIT_STATUS="${CHILD_STATUS}"
-        fi
-        terminate
-    fi
+    case "${EVENT_NAME}" in
+        started)
+            pid="$(wrapper_pid "${EVENT_DETAIL}")"
+            READY_PIDS="${READY_PIDS} ${pid}"
+            if [ -n "${STOP_REQUESTED}" ]; then
+                kill -TERM "${pid}" 2>/dev/null || true
+            fi
+            ;;
+        exited)
+            REPORTED=$((REPORTED + 1))
+            echo "${EVENT_DETAIL} exited with status ${EVENT_STATUS}"
+            if [ "${REPORTED}" -eq 1 ]; then
+                # A crash sets the container status. A requested stop exits 0.
+                if [ -z "${STOP_REQUESTED}" ]; then
+                    EXIT_STATUS="${EVENT_STATUS}"
+                fi
+                terminate
+            fi
+            ;;
+    esac
 done
 wait "${DOCKER_GEN_PID}" "${REGISTRY_PID}" "${COREDNS_PID}" 2>/dev/null || true
 exit "${EXIT_STATUS}"
